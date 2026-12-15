@@ -12,9 +12,10 @@ import { verifyRecord, verifyChain, verifyCheckpoint, verifyInclusion, verifyWit
 import { keyIdFromPublicKeyPem, recordHash, hashCanonical, checkpointBody, checkpointHash } from "../src/hash.js";
 import { generateKeyPairSync, sign as cryptoSign } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, writeFileSync, rmSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { canonicalize } from "../src/canonicalize.js";
+import { firstRepeatedMemberName, repeatsTopLevelMember, firstNonIntegerNumber } from "../src/strict-json.js";
 
 const vectors = join(dirname(fileURLToPath(import.meta.url)), "vectors");
 const readJson = (n) => JSON.parse(readFileSync(join(vectors, n), "utf8"));
@@ -518,4 +519,196 @@ test("0.2 link: a matching link is decided on the body alone; the previous check
   const r = verifyCheckpoint(v02Json("cp-4.emitted.json"), v02Jsonl("records-cp-4.jsonl"), { ...prev, witnesses: [...prev.witnesses, trap] }, v02LogPem);
   assert.equal(r.result, "VALID", r.reasons.join("; "));
   assert.equal(touched, 0, "witness entries of the previous checkpoint were not read");
+});
+
+// ─── Consistency checks (spec §3, §6, §6.3) ─────────────────────────────────
+//
+// Range adjacency, records of the checkpoint's own log, the served record_hash,
+// and the two constraints on a 0.2 checkpoint: no repeated member name, and
+// only integers below 2^53 in its body.
+
+const cc = (n) => join(vectors, "consistency", n);
+const ccText = (n) => readFileSync(cc(n), "utf8");
+const ccJson = (n) => JSON.parse(ccText(n));
+const ccJsonl = (n) => ccText(n).split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l));
+const ccPem = ccText("log.pub.pem");
+const ccExpected = ccJson("expected.json");
+
+for (const c of ccExpected.cases) {
+  test(`consistency vectors: ${c.name}`, () => {
+    let r;
+    if (c.check === "checkpoint")
+      r = verifyCheckpoint(ccJson(c.cp), ccJsonl(c.records), c.prev ? ccJson(c.prev) : undefined, ccPem, undefined, {
+        checkpointText: ccText(c.cp),
+        prevCheckpointText: c.prev ? ccText(c.prev) : undefined,
+      });
+    else if (c.check === "record") r = verifyRecord(ccJson(c.record));
+    else if (c.check === "chain") r = verifyChain(ccJsonl(c.records));
+    else if (c.check === "inclusion") r = verifyInclusion(ccJson(c.record), ccJson(c.proof), ccJson(c.cp));
+    else assert.fail(`unknown check: ${c.check}`);
+    assert.equal(r.result, c.result, r.reasons.join("; "));
+    assert.deepEqual(r.reasons, c.reasons);
+  });
+}
+
+test("consistency vectors: every file in the directory is used by a case, and every case names files that exist", () => {
+  const named = new Set(["expected.json", "log.pub.pem"]);
+  for (const c of ccExpected.cases) for (const k of ["cp", "prev", "records", "record", "proof"]) if (c[k]) named.add(c[k]);
+  const present = new Set(readdirSync(join(vectors, "consistency")));
+  assert.deepEqual([...named].filter((f) => !present.has(f)), [], "named but missing");
+  assert.deepEqual([...present].filter((f) => !named.has(f)), [], "present but unused");
+});
+
+test("range adjacency is judged only once the link holds, and only against a well-formed previous range", () => {
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const pem = publicKey.export({ type: "spki", format: "pem" });
+  const sign = (body) => ({ ...body, signature: { alg: "ed25519", key_id: keyIdFromPublicKeyPem(pem), sig: cryptoSign(null, Buffer.from(canonicalize(body), "utf8"), privateKey).toString("base64url") }, witnesses: [] });
+  // A previous checkpoint whose own range is not a range: the link to it holds, and it is named as the defect.
+  for (const range of [undefined, null, "2-2", { from_seq: 2 }, { from_seq: 3, to_seq: 2 }, { from_seq: -1, to_seq: 2 }, { from_seq: 2, to_seq: 2.5 }]) {
+    const prev = sign({ ...checkpointBody(ccJson("c-2.json")), mca_version: "0.1", range });
+    const cp = sign({ ...checkpointBody(ccJson("c-3.json")), mca_version: "0.1", prev_checkpoint_hash: hashCanonical(prev) });
+    const r = verifyCheckpoint(cp, ccJsonl("records-seq-3.jsonl"), prev, pem);
+    assert.equal(r.result, "INVALID", JSON.stringify(range));
+    assert.deepEqual(r.reasons, ["bad-prev-checkpoint:bad-range"], JSON.stringify(range));
+  }
+  // A link reached through late witness entries is a held link too: the range is still judged.
+  const prev = sign(checkpointBody(ccJson("a-1.json")));
+  const skips = sign({ ...checkpointBody(ccJson("a-2.skips-seq-2.json")), prev_checkpoint_hash: hashCanonical(prev) });
+  const late = { witness_id: "witness.late.example", key_id: "k", alg: "ed25519", timestamp: "2026-01-15T12:40:00.000Z", sig: "x" };
+  const r = verifyCheckpoint(skips, ccJsonl("records-seq-3.jsonl"), { ...prev, witnesses: [late] }, pem);
+  assert.equal(r.result, "INVALID");
+  assert.deepEqual(r.reasons, ["checkpoint-chain-broken:range-not-adjacent:previous-ends-at-seq-1-this-starts-at-seq-3"]);
+});
+
+test("a served record_hash of any other value or type is a mismatch; an absent one is not looked for", () => {
+  const record = ccJson("record-seq-2.served.json");
+  const { record_hash: _h, ...bare } = record;
+  assert.equal(verifyRecord(bare).result, "VALID");
+  for (const wrong of [null, "", 0, record.record_hash.toUpperCase(), [record.record_hash]]) {
+    const r = verifyRecord({ ...bare, record_hash: wrong });
+    assert.equal(r.result, "INVALID", JSON.stringify(wrong));
+    assert.deepEqual(r.reasons, ["record_hash-mismatch:served-value-differs-from-recomputed"]);
+  }
+});
+
+test("inclusion: a checkpoint given as a bare root names no log, so no log is compared", () => {
+  const { merkle_root } = ccJson("c-2.json");
+  const r = verifyInclusion(ccJson("record-seq-2.served.json"), ccJson("inclusion-seq-2.path.json"), { merkle_root });
+  assert.equal(r.result, "VALID", r.reasons.join("; "));
+});
+
+test("repeated member names: found at any depth, after decoding escapes, and never inside a string value", () => {
+  assert.equal(firstRepeatedMemberName('{"a":1,"b":{"c":[{"d":1},{"d":2}]}}'), null, "the same name in two objects is no repeat");
+  assert.equal(firstRepeatedMemberName('{"a":1,"a":2}'), "/a");
+  assert.equal(firstRepeatedMemberName('{"a":1,"\\u0061":2}'), "/a", "an escaped name is the same name");
+  assert.equal(firstRepeatedMemberName('{"n":{"x":[0,{"k":1,"k":1}]}}'), "/n/x/1/k");
+  assert.equal(firstRepeatedMemberName('{"a":"{\\"a\\":1,\\"a\\":2}","b":"\\\\","c":"},{"}'), null, "text inside a string is not structure");
+  assert.equal(firstRepeatedMemberName('{"a/b":1,"~":2,"a/b":3}'), "/a~1b", "the pointer escapes / and ~");
+  assert.equal(firstRepeatedMemberName('[1,"a","a",{"":0,"":0}]'), "/3/", "the empty name can repeat too");
+  assert.equal(firstRepeatedMemberName("  [ ]  "), null);
+  assert.equal(firstRepeatedMemberName('"a"'), null);
+});
+
+test("repeated member names: a name from untrusted input cannot break out of the one-line report, and the pointer is bounded", () => {
+  const p = firstRepeatedMemberName('{"x\\ny: VALID":1,"x\\ny: VALID":2}');
+  assert.equal(p, "/x\\ny: VALID");
+  assert.ok(!/[^\x20-\x7e]/.test(p), "printable ASCII only");
+  assert.equal(firstRepeatedMemberName('{"\\u00e9\\u2028":1,"\\u00e9\\u2028":2}'), "/\\u00e9\\u2028");
+  const long = JSON.stringify("n".repeat(5000));
+  assert.ok(firstRepeatedMemberName(`{${long}:1,${long}:2}`).length < 80);
+  const depth = 200_000; // far past any call stack
+  const deep = "[".repeat(depth) + '{"k":1,"k":2}' + "]".repeat(depth);
+  const found = firstRepeatedMemberName(deep);
+  assert.ok(found.startsWith("/0/0/") && found.length <= 203, `bounded: ${found.length}`);
+});
+
+test("mca_version written twice: only the top-level member counts, wherever other repeats sit", () => {
+  assert.equal(repeatsTopLevelMember('{"mca_version":"0.2","a":1,"mca_version":"0.1"}', "mca_version"), true);
+  assert.equal(repeatsTopLevelMember('{"a":1,"a":2,"b":{"c":1,"c":1},"mca_version":"0.2","mca_\\u0076ersion":"0.1"}', "mca_version"), true, "found after other repeats, and through an escape");
+  assert.equal(repeatsTopLevelMember('{"mca_version":"0.1","notes":{"mca_version":"0.2","mca_version":"0.2"}}', "mca_version"), false, "a nested member of that name is not the version");
+  assert.equal(repeatsTopLevelMember('{"mca_version":"0.1","a":1,"a":2}', "mca_version"), false);
+  assert.equal(repeatsTopLevelMember('[{"mca_version":"0.1","mca_version":"0.2"}]', "mca_version"), false, "top level means the top-level object");
+});
+
+test("a 0.1 checkpoint may repeat other names, at any depth, and is read as before", () => {
+  const text = ccText("a-2.json").replace('"from_seq": 2,', '"from_seq": 2,\n    "from_seq": 2,');
+  assert.equal(firstRepeatedMemberName(text), "/range/from_seq");
+  const r = verifyCheckpoint(JSON.parse(text), ccJsonl("records-seq-2.jsonl"), ccJson("a-1.json"), ccPem, undefined, { checkpointText: text, prevCheckpointText: ccText("a-1.json") });
+  assert.equal(r.result, "VALID", r.reasons.join("; "));
+});
+
+test("numbers: only integers below 2^53 pass, wherever they sit", () => {
+  assert.equal(firstNonIntegerNumber({ a: 0, b: [-1, 2 ** 53 - 1, -(2 ** 53 - 1)], c: { d: "1.5", e: true, f: null } }), null);
+  assert.equal(firstNonIntegerNumber({ a: 1, b: [1, 1.5] }), "/b/1");
+  assert.equal(firstNonIntegerNumber({ a: { "x/y": 2 ** 53 } }), "/a/x~1y");
+  assert.equal(firstNonIntegerNumber({ first: 0.1, second: 0.2 }), "/first", "document order");
+  assert.equal(firstNonIntegerNumber(1e400), "/", "what JSON.parse makes of 1e400");
+  assert.equal(firstNonIntegerNumber(JSON.parse("[1.0, 1e2, -0]")), null, "1.0, 1e2 and -0 are integers once parsed");
+  let deep = 1.5;
+  for (let i = 0; i < 200_000; i++) deep = [deep];
+  assert.ok(firstNonIntegerNumber(deep).length <= 203);
+});
+
+test("a 0.2 checkpoint: numbers in `signature` and `witnesses` are outside the body and are not judged", () => {
+  const cp = ccJson("c-2.json");
+  const r = verifyCheckpoint({ ...cp, signature: { ...cp.signature, weight: 1.5 }, witnesses: [{ witness_id: "witness.x.example", weight: 1.5 }] },
+    ccJsonl("records-seq-2.jsonl"), ccJson("c-1.json"), ccPem);
+  assert.equal(r.result, "VALID", r.reasons.join("; "));
+  assert.deepEqual(r.reasons, ["WITNESS_UNVERIFIED:witness.x.example"]);
+});
+
+test("repeated names are found only in the text: without it the check is not made, and text that is not JSON is reported", () => {
+  const text = ccText("c-2.repeated-name-two-values.json");
+  const cp = JSON.parse(text); // keeps the last copy, the signed one
+  const args = [cp, ccJsonl("records-seq-2.jsonl"), ccJson("c-1.json"), ccPem, undefined];
+  assert.equal(verifyCheckpoint(...args).result, "VALID", "a parsed value cannot show the repeat");
+  assert.deepEqual(verifyCheckpoint(...args, { checkpointText: text }).reasons, ["repeated-member-name:/timestamp"]);
+  assert.deepEqual(verifyCheckpoint(...args, { checkpointText: "{not json" }).reasons, ["repeated-member-name:(text-is-not-json)"]);
+  // A repeat inside `signature` or `witnesses` counts as well: the whole 0.2 checkpoint is I-JSON, not only its body.
+  const inSig = ccText("c-2.json").replace('"alg": "ed25519",', '"alg": "ed25519",\n    "alg": "ed25519",');
+  assert.deepEqual(verifyCheckpoint(...args.slice(0, 0), JSON.parse(inSig), ...args.slice(1), { checkpointText: inSig }).reasons, ["repeated-member-name:/signature/alg"]);
+});
+
+test("CLI: `mca verify checkpoint` reads the text, so a repeated name is INVALID (exit 1); `mca checkpoint-hash` refuses to hash it (exit 2)", () => {
+  const cli = join(dirname(fileURLToPath(import.meta.url)), "..", "src", "cli.js");
+  const run = (...a) => spawnSync(process.execPath, [cli, ...a], { encoding: "utf8" });
+  const verify = (cp, prev, records) => run("verify", "checkpoint", cc(cp), "--records", cc(records), "--prev", cc(prev), "--key", cc("log.pub.pem"));
+  let r = verify("c-2.json", "c-1.json", "records-seq-2.jsonl");
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(r.stdout, "checkpoint: VALID\nreasons: UNWITNESSED\n");
+  r = verify("c-2.repeated-name-two-values.json", "c-1.json", "records-seq-2.jsonl");
+  assert.equal(r.status, 1);
+  assert.equal(r.stdout, "checkpoint: INVALID\nreasons: repeated-member-name:/timestamp\n");
+  r = verify("c-3.json", "c-2.repeated-name.json", "records-seq-3.jsonl");
+  assert.equal(r.status, 1);
+  assert.equal(r.stdout, "checkpoint: INVALID\nreasons: bad-prev-checkpoint:repeated-member-name:/hash_alg\n");
+  r = verify("c-3.skips-seq-3.json", "c-2.json", "records-seq-4.jsonl");
+  assert.equal(r.status, 1);
+  assert.equal(r.stdout, "checkpoint: INVALID\nreasons: checkpoint-chain-broken:range-not-adjacent:previous-ends-at-seq-2-this-starts-at-seq-4\n");
+  r = run("checkpoint-hash", cc("c-2.repeated-name.json"));
+  assert.equal(r.status, 2);
+  assert.equal(r.stdout, "");
+  assert.match(r.stderr, /^mca: error: .* repeats a member name at \/hash_alg: /);
+  r = run("checkpoint-hash", cc("a-2.repeated-name.json")); // a 0.1 checkpoint: hashed as before
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^[0-9a-f]{64}\n$/);
+  r = run("checkpoint-hash", cc("a-2.two-versions.json"));
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /^mca: error: .* repeats a member name at \/mca_version: /);
+});
+
+test("production: every captured checkpoint and record passes the consistency checks, with the reasons it had before", () => {
+  let prev;
+  for (let n = 5; n <= 15; n++) {
+    const text = readFileSync(prod(`checkpoint-rh1-cp-${n}.json`), "utf8");
+    const cp = JSON.parse(text);
+    const records = prodJsonl(`records-rh1-cp-${n}.jsonl`);
+    const without = verifyCheckpoint(cp, records, prev?.cp, prodPem);
+    const withText = verifyCheckpoint(cp, records, prev?.cp, prodPem, undefined, { checkpointText: text, prevCheckpointText: prev?.text });
+    assert.equal(withText.result, "VALID", `rh1-cp-${n}: ${withText.reasons.join("; ")}`);
+    assert.deepEqual(withText.reasons, without.reasons);
+    assert.ok(records.every((r) => r.record_hash === recordHash(r) && r.log_id === cp.log_id), `rh1-cp-${n}: served hashes and log name`);
+    if (prev) assert.equal(cp.range.from_seq, prev.cp.range.to_seq + 1);
+    prev = { cp, text };
+  }
 });

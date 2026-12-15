@@ -1,0 +1,19 @@
+{
+  "mca_version": "0.2",
+  "log_id": "log.iondra.com/main",
+  "checkpoint_id": "c-2",
+  "range": {
+    "from_seq": 2,
+    "to_seq": 2
+  },
+  "merkle_root": "612b1ebd83b02be993caf6b40fc63061c4f8187da4a45c79bb336acbaf062513",
+  "prev_checkpoint_hash": "5dfdf96f5b0146c31fae9d492c64603f8a9fa26c99e7bed5042873ffc7d7a597",
+  "hash_alg": "sha-256",
+  "timestamp": "2026-01-15T12:20:00.000Z",
+  "signature": {
+    "alg": "ed25519",
+    "key_id": "ed25519:bab4fa69230b4c5e",
+    "sig": "fgPnXLqkTJaFOp_sKd6_zd1vltbvNbJKrPh-xSQfBGLvvM8z-nkARWypjD7oYCLRS0pYfaXHuafsZkmR0KWvDQ"
+  },
+  "witnesses": []
+}
