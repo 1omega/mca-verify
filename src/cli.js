@@ -6,11 +6,14 @@
  *   mca verify chain <jsonl>
  *   mca verify checkpoint <cp> --records <jsonl> [--prev cp] [--key pem] [--hmac-secret s]
  *                         [--witness-key <key_id|witness_id>=<pem> ...]
+ *       (the checkpoint files are also read as text: a 0.2 checkpoint that repeats a
+ *        member name is INVALID, and only the text shows the repeat)
  *   mca verify inclusion --record f --proof f --checkpoint f
  *       (--proof accepts the bare audit_path array or a log's inclusion-proof object)
  *   mca checkpoint-hash <cp>
  *       (prints the v0.2 checkpoint_hash: the same for every copy of a Checkpoint,
- *        whatever witness entries the copy carries)
+ *        whatever witness entries the copy carries; a 0.2 checkpoint that repeats a
+ *        member name is refused, exit 2)
  *
  * Exit codes for `mca verify`: 0 = VALID, 1 = INVALID, 2 = usage/IO error.
  * `mca checkpoint-hash` exits 0 when it printed a hash and 2 otherwise. It
@@ -20,6 +23,7 @@
 import { readFileSync } from "node:fs";
 import { verifyRecord, verifyChain, verifyCheckpoint, verifyInclusion } from "./verify.js";
 import { checkpointHash } from "./hash.js";
+import { firstRepeatedMemberName, repeatsTopLevelMember } from "./strict-json.js";
 
 function die(msg) {
   console.error(`mca: error: ${msg}`);
@@ -27,8 +31,14 @@ function die(msg) {
 }
 
 function readJson(path) {
+  return readJsonWithText(path).value;
+}
+
+/** A JSON file as its parsed value and its text. Only the text shows a repeated member name. */
+function readJsonWithText(path) {
   try {
-    return JSON.parse(readFileSync(path, "utf8"));
+    const text = readFileSync(path, "utf8");
+    return { value: JSON.parse(text), text };
   } catch (e) {
     die(`cannot read/parse ${path}: ${e.message}`);
   }
@@ -83,8 +93,11 @@ function report(label, r) {
 const [verb, sub, ...rest] = process.argv.slice(2);
 if (verb === "checkpoint-hash") {
   if (!sub || rest.length > 0) die("usage: mca checkpoint-hash <cp>");
-  const cp = readJson(sub);
+  const { value: cp, text } = readJsonWithText(sub);
   if (typeof cp !== "object" || cp === null || Array.isArray(cp)) die(`${sub} is not a JSON object`);
+  // A 0.2 Checkpoint that repeats a member name has no single body (spec 6.3): the hash would depend on the parser.
+  const repeated = cp.mca_version === "0.2" ? firstRepeatedMemberName(text) : repeatsTopLevelMember(text, "mca_version") ? "/mca_version" : null;
+  if (repeated !== null) die(`${sub} repeats a member name at ${repeated}: which bytes it hashes to would depend on the parser`);
   let h;
   try {
     h = checkpointHash(cp);
@@ -140,16 +153,15 @@ if (sub === "record") {
       die(`cannot read key ${keyPath}: ${e.message}`);
     }
   }
+  const cp = readJsonWithText(cpFile);
+  const prev = prevPath !== undefined ? readJsonWithText(prevPath) : undefined;
   report(
     "checkpoint",
-    verifyCheckpoint(
-      readJson(cpFile),
-      readJsonl(recordsPath),
-      prevPath !== undefined ? readJson(prevPath) : undefined,
-      pem,
-      hmacSecret,
-      { witnessKeys },
-    ),
+    verifyCheckpoint(cp.value, readJsonl(recordsPath), prev?.value, pem, hmacSecret, {
+      witnessKeys,
+      checkpointText: cp.text,
+      prevCheckpointText: prev?.text,
+    }),
   );
 } else if (sub === "inclusion") {
   const args = [...rest];

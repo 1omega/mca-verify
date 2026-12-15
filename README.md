@@ -33,8 +33,13 @@ Programmatic use (ESM):
 
 ```js
 import { verifyRecord, verifyChain, verifyCheckpoint, verifyInclusion, verifyWitness } from "@mca/verify";
-// verifyCheckpoint(cp, records, prevCp, operatorPem, hmacSecret, { witnessKeys: { "<key_id>": pem } })
+// verifyCheckpoint(cp, records, prevCp, operatorPem, hmacSecret, {
+//   witnessKeys: { "<key_id>": pem },
+//   checkpointText, prevCheckpointText,   // the JSON text cp and prevCp were parsed from (see below)
+// })
 ```
+
+Pass `checkpointText` and `prevCheckpointText` whenever you hold the text. A v0.2 checkpoint must not repeat a member name, and only the text shows a repeat: `JSON.parse` keeps one copy and drops the other without a word. Without the text that one check is not made. The CLI always passes it.
 
 ## Result vocabulary
 
@@ -62,6 +67,8 @@ npm run test:regen    # regenerate, then test: use after changing test/gen-vecto
 
 Per spec Appendix B, an implementation claiming **Verifier** conformance MUST pass these vectors (positive chains, tampered-record, gap, forged-checkpoint, and the privacy/sealed-history cases).
 
+`test/vectors/consistency/` holds the consistency-check cases (see the 0.2.0-draft.2 changes below): its own log key, two short logs, and an `expected.json` that names the check, the files and the exact reasons of every case. Five of its files repeat a member name on purpose, so read them as text before you parse them.
+
 ## Verifying the live IONDRA log
 
 `test/vectors/production/` holds checkpoints `rh1-cp-5..8`, records `seq 0..5`, the operator key and one served inclusion proof, captured from `log.iondra.com/main/record-hash-v1` on 2026-11-04, and checkpoints `rh1-cp-9..15` with their records and both witness keys, captured on 2026-11-18. They are static (not regenerated) and are the first conformance vectors taken from a running log rather than generated here:
@@ -77,7 +84,27 @@ mca verify inclusion  --record test/vectors/production/record-seq-4.json \
     --checkpoint test/vectors/production/checkpoint-rh1-cp-8.json
 ```
 
-## Changes in 0.2.0 (draft, not released) — the checkpoint chain link
+## Changes in 0.2.0-draft.2 (not released) — consistency checks
+
+Five checks the specification already calls for and the verifier did not make. No hash, signature or link is computed differently.
+
+| Check | Spec | Applies to | Reason when it fails |
+|---|---|---|---|
+| **Range adjacency.** A checkpoint's range starts one past the end of the range of the checkpoint it links to | §6, §6.3 | every checkpoint verified with `--prev` | `checkpoint-chain-broken:range-not-adjacent:previous-ends-at-seq-<n>-this-starts-at-seq-<m>`; `bad-prev-checkpoint:bad-range` when the previous checkpoint's own range is not a range |
+| **Log name.** The records under a checkpoint, and a record proved under one, name the checkpoint's `log_id` | §3, §6 | `verify checkpoint`, `verify inclusion` | `range-record-mismatch:position-<i>-is-from-another-log`; `record-checkpoint-mismatch:log_id` |
+| **Served `record_hash`.** When a record carries `record_hash`, it equals the recomputed hash | §3 | `verify record`, `chain`, `checkpoint`, `inclusion` | `record_hash-mismatch:served-value-differs-from-recomputed`; under a checkpoint `range-record-mismatch:position-<i>-served-record_hash-differs` |
+| **Repeated member names.** A v0.2 checkpoint repeats no member name in any of its objects | §6.3 (MUST, for a verifier that can detect it) | v0.2 checkpoints, when the text is given | `repeated-member-name:<JSON Pointer>`; `bad-prev-checkpoint:repeated-member-name:<JSON Pointer>` for the previous checkpoint |
+| **Whole numbers.** Every number in the body of a v0.2 checkpoint is an integer with absolute value below 2^53 | §6.3 (SHOULD reject) | v0.2 checkpoints | `body-number-not-an-integer-below-2^53:<JSON Pointer>` |
+
+- **Range adjacency is judged only once the link holds.** Until the hash matches, the supplied checkpoint is not known to be the previous one, so a wrong `--prev` file is reported as the hash mismatch it always was. When the link holds and the ranges do not meet, the operator signed a checkpoint that skips or repeats records: that is the new INVALID.
+- **Repeated names need the text.** `mca verify checkpoint` reads it from the files. `mca checkpoint-hash` refuses a v0.2 checkpoint that repeats a name (exit `2`), because which bytes it hashes to would depend on the parser. Library callers pass `checkpointText` / `prevCheckpointText`. The repeat is looked for in the whole checkpoint, `signature` and `witnesses` included. No link is checked against a v0.2 previous checkpoint that repeats a name.
+- **The two v0.2 constraints do not touch v0.1 checkpoints**, as the specification says: a v0.1 checkpoint with a repeated name or a fraction in `notes` verifies as it did. One case is refused whatever the version: a checkpoint whose text writes `mca_version` twice. The version selects the rules, so a parser that keeps the other copy may read a v0.2 checkpoint; no reading of such a text is accepted (`repeated-member-name:/mca_version`).
+- A member name in a reason comes from untrusted input: it is written in printable ASCII with escapes and cut to a bounded length, so it cannot add a line to the report.
+- New module `src/strict-json.js`: `firstRepeatedMemberName(text)`, `repeatsTopLevelMember(text, name)` and `firstNonIntegerNumber(value)`.
+- New vectors: `test/vectors/consistency/` (27 cases). No existing vector file changed.
+- **Compatibility.** Every existing vector, the production set `rh1-cp-5..15` included, gives the same result and the same reasons as before, and no existing test was changed. Input that changes from VALID to INVALID: a held link between ranges that do not meet; records naming another log under a checkpoint or in an inclusion check; a served `record_hash` that differs from the recomputed one; a v0.2 checkpoint that repeats a member name (text given) or holds a number that is not an integer below 2^53; any checkpoint whose text writes `mca_version` twice.
+
+## Changes in 0.2.0-draft.1 (not released) — the checkpoint chain link
 
 Fixes [mca-spec issue #2](https://github.com/1omega/mca-spec/issues/2). In v0.1 `prev_checkpoint_hash` covered the whole previous checkpoint, its `witnesses` array included. Witness entries are merged after a checkpoint is emitted, so the link value depended on when the previous checkpoint was fetched.
 

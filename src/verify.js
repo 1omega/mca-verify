@@ -11,6 +11,7 @@ import { createHmac, verify as cryptoVerify, timingSafeEqual } from "node:crypto
 import { canonicalize } from "./canonicalize.js";
 import { recordHash, hashCanonical, checkpointBody, checkpointHash, ZERO64 } from "./hash.js";
 import { merkleRoot, verifyInclusionPath } from "./merkle.js";
+import { firstRepeatedMemberName, repeatsTopLevelMember, firstNonIntegerNumber } from "./strict-json.js";
 
 const HEX64 = /^[0-9a-f]{64}$/;
 const SUBJECT_TYPES = new Set(["machine", "human", "system"]);
@@ -42,6 +43,29 @@ const REQUIRED_RECORD_FIELDS = [
  */
 const LINK_FORM = { "0.1": "full", "0.2": "signed-body" };
 const CHECKPOINT_VERSIONS = new Set(Object.keys(LINK_FORM));
+
+/**
+ * The repeated member name that makes a Checkpoint unacceptable, as a JSON
+ * Pointer, or null. `text` is the JSON text the caller says the Checkpoint was
+ * parsed from, and `version` the `mca_version` of the parsed value.
+ *
+ * A 0.2 Checkpoint may repeat no member name (§6.3). A 0.1 Checkpoint is not
+ * constrained, with one exception that follows from the rule itself: when the
+ * text writes `mca_version` twice, which rules apply depends on which copy a
+ * parser keeps, and a parser that keeps the other copy may read a 0.2
+ * Checkpoint. No reading of such a text is acceptable.
+ *
+ * Text that is not JSON is reported, never thrown.
+ */
+function repeatedNameIn(text, version) {
+  try {
+    JSON.parse(text);
+    if (version === "0.2") return firstRepeatedMemberName(text);
+    return repeatsTopLevelMember(text, "mca_version") ? "/mca_version" : null;
+  } catch {
+    return "(text-is-not-json)";
+  }
+}
 
 /** A witness entry's name for a result string. Entries are untrusted: only a string is used as given. */
 const witnessLabel = (entry, i) => (typeof entry?.witness_id === "string" ? entry.witness_id : `#${i}`);
@@ -110,22 +134,35 @@ function witnessesNotCoveredByLink(linkHash, prevCp) {
 
 /**
  * Checkpoint chain link (§13.3): does `cp.prev_checkpoint_hash` commit to `prevCp`?
- * Pushes failures to `reasons` and caveats to `caveats`.
+ * Pushes failures to `reasons` and caveats to `caveats`. Returns true when the
+ * link holds, so that the caller goes on to what only a held link can show.
+ *
+ * `prevText`, when given, is the JSON text `prevCp` was parsed from. A 0.2
+ * previous Checkpoint that repeats a member name has no single body (§6.3):
+ * which bytes it hashes to depends on the parser, so no link to it is checked.
  */
-function verifyCheckpointLink(cp, prevCp, reasons, caveats) {
+function verifyCheckpointLink(cp, prevCp, reasons, caveats, prevText) {
   if (typeof prevCp !== "object" || Array.isArray(prevCp)) {
     reasons.push("bad-prev-checkpoint:not-a-json-object");
-    return;
+    return false;
   }
   if (prevCp.log_id !== cp.log_id) {
     // Each Log (and each generation of a Log) has its own chain from genesis.
     reasons.push("checkpoint-chain-broken:prev-checkpoint-is-from-another-log");
-    return;
+    return false;
   }
   if (prevCp.mca_version === "0.2" && cp.mca_version === "0.1") {
     // The link form never goes back: once a Log emits a 0.2 Checkpoint, every later one is 0.2.
     reasons.push("checkpoint-chain-broken:version-downgrade:0.1-after-0.2");
-    return;
+    return false;
+  }
+  // A previous Checkpoint that repeats a name it may not repeat has no single body to link to.
+  if (typeof prevText === "string") {
+    const repeated = repeatedNameIn(prevText, prevCp.mca_version);
+    if (repeated !== null) {
+      reasons.push(`bad-prev-checkpoint:repeated-member-name:${repeated}`);
+      return false;
+    }
   }
   const link = cp.prev_checkpoint_hash;
   // The signed-body hash first: a 0.2 link depends on nothing else, so a witness
@@ -135,9 +172,9 @@ function verifyCheckpointLink(cp, prevCp, reasons, caveats) {
     body = checkpointHash(prevCp);
   } catch (e) {
     reasons.push(`prev-checkpoint-not-canonicalizable:${e.message}`);
-    return;
+    return false;
   }
-  if (LINK_FORM[cp.mca_version] === "signed-body" && link === body) return; // nothing else is read for a matching 0.2 link
+  if (LINK_FORM[cp.mca_version] === "signed-body" && link === body) return true; // nothing else is read for a matching 0.2 link
   // The full form covers `witnesses` too and may have no canonical form even when the body does.
   let full = null;
   let fullError = null;
@@ -150,16 +187,16 @@ function verifyCheckpointLink(cp, prevCp, reasons, caveats) {
     // Name the commonest operator mistake instead of a bare mismatch.
     if (full !== null && link === full) reasons.push("checkpoint-chain-broken:link-is-the-0.1-full-form-in-a-0.2-checkpoint");
     else reasons.push("checkpoint-chain-broken:prev_checkpoint_hash-mismatch");
-    return;
+    return false;
   }
   // v0.1 full form.
-  if (full !== null && link === full) return;
+  if (full !== null && link === full) return true;
   // A body-form link in a 0.1 Checkpoint is the wrong form. Decide it here, before the
   // witness search: for a previous Checkpoint with no `signature`, setting every witness
   // aside yields exactly the body, and the search would accept it.
   if (link === body) {
     reasons.push("checkpoint-chain-broken:link-is-the-0.2-signed-body-form-in-a-0.1-checkpoint");
-    return;
+    return false;
   }
   const { uncovered, exhaustive } = witnessesNotCoveredByLink(link, prevCp);
   if (uncovered !== null) {
@@ -167,7 +204,7 @@ function verifyCheckpointLink(cp, prevCp, reasons, caveats) {
     // to; the link just does not cover these witness entries. Valid, and never silent.
     for (const [i, entry] of uncovered.entries())
       caveats.push(`PREV_WITNESS_ADDED_AFTER_LINK:${witnessLabel(entry, i)}`);
-    return;
+    return true;
   }
   if (!exhaustive)
     // Not every combination of witness entries was tried. The link may still be
@@ -175,6 +212,23 @@ function verifyCheckpointLink(cp, prevCp, reasons, caveats) {
     reasons.push(`checkpoint-chain-broken:prev_checkpoint_hash-mismatch:witness-search-incomplete:${prevCp.witnesses.length}-entries`);
   else if (fullError) reasons.push(`prev-checkpoint-not-canonicalizable:${fullError.message}`);
   else reasons.push("checkpoint-chain-broken:prev_checkpoint_hash-mismatch");
+  return false;
+}
+
+/**
+ * Range adjacency (§6, §6.3): a Checkpoint's range starts one past the end of
+ * the range of the Checkpoint it links to. Checked only once the link holds:
+ * until then the supplied Checkpoint is not known to be the previous one, and a
+ * wrong file is reported as the hash mismatch it is.
+ */
+function verifyRangeAdjacency(cp, prevCp, reasons) {
+  const { from_seq: prevFrom, to_seq: prevTo } = prevCp.range ?? {};
+  if (!Number.isInteger(prevFrom) || !Number.isInteger(prevTo) || prevTo < prevFrom || prevFrom < 0) {
+    reasons.push("bad-prev-checkpoint:bad-range");
+    return;
+  }
+  if (cp.range.from_seq !== prevTo + 1)
+    reasons.push(`checkpoint-chain-broken:range-not-adjacent:previous-ends-at-seq-${prevTo}-this-starts-at-seq-${cp.range.from_seq}`);
 }
 
 const ok = (reasons = []) => ({ result: "VALID", reasons });
@@ -218,6 +272,9 @@ export function verifyRecord(ar, evidenceBundle) {
     return bad([`not-canonicalizable:${e.message}`]);
   }
   if (!HEX64.test(hash)) return bad(["record_hash-recompute-failed"]);
+  // A served `record_hash` is checked, never used (§3).
+  if (ar.record_hash !== undefined && ar.record_hash !== hash)
+    reasons.push("record_hash-mismatch:served-value-differs-from-recomputed");
 
   if (evidenceBundle !== undefined) {
     let eh;
@@ -273,6 +330,12 @@ export function verifyChain(ars) {
  *  - UNWITNESSED when the witnesses array is empty/absent.
  *  - SEALED_HISTORY_PRESENT when notes.sealed_history is true.
  *  - PRIVATE_MODE for hs256 checkpoints (non-verifiable by third parties).
+ *
+ * `opts.checkpointText` and `opts.prevCheckpointText` are the JSON texts `cp`
+ * and `prevCp` were parsed from. Only the text shows a repeated member name
+ * (a parser keeps one of the two and drops the other), so a caller that holds
+ * the text passes it; a 0.2 Checkpoint that repeats a name is INVALID (§6.3).
+ * Without the text that one check is not made. The CLI always passes it.
  */
 export function verifyCheckpoint(cp, ars, prevCp, ed25519PubkeyPem, hmacSecret, opts = {}) {
   if (typeof cp !== "object" || cp === null || Array.isArray(cp))
@@ -291,6 +354,17 @@ export function verifyCheckpoint(cp, ars, prevCp, ed25519PubkeyPem, hmacSecret, 
   const { from_seq, to_seq } = cp.range ?? {};
   if (!Number.isInteger(from_seq) || !Number.isInteger(to_seq) || to_seq < from_seq || from_seq < 0)
     reasons.push("bad-range");
+  // A 0.2 Checkpoint is constrained so that every implementation derives the same
+  // body bytes from it (§6.3). Neither constraint applies to a 0.1 Checkpoint,
+  // except that no Checkpoint may write `mca_version` twice (see repeatedNameIn).
+  if (typeof opts.checkpointText === "string") {
+    const repeated = repeatedNameIn(opts.checkpointText, cp.mca_version);
+    if (repeated !== null) reasons.push(`repeated-member-name:${repeated}`);
+  }
+  if (cp.mca_version === "0.2") {
+    const number = firstNonIntegerNumber(checkpointBody(cp));
+    if (number !== null) reasons.push(`body-number-not-an-integer-below-2^53:${number}`);
+  }
 
   // Merkle root over the supplied range must recompute to the claimed root.
   if (reasons.length === 0) {
@@ -302,6 +376,9 @@ export function verifyCheckpoint(cp, ars, prevCp, ed25519PubkeyPem, hmacSecret, 
       for (let i = 0; i < ars.length; i++) {
         if (ars[i]?.seq !== from_seq + i)
           reasons.push(`range-record-mismatch:position-${i}-has-seq-${ars[i]?.seq}`);
+        // A Checkpoint covers records of its own Log (§6).
+        else if (ars[i].log_id !== cp.log_id)
+          reasons.push(`range-record-mismatch:position-${i}-is-from-another-log`);
       }
       if (reasons.length === 0) {
         const leaves = [];
@@ -312,6 +389,9 @@ export function verifyCheckpoint(cp, ars, prevCp, ed25519PubkeyPem, hmacSecret, 
             reasons.push(`record-not-canonicalizable:position-${i}:${e.message}`);
             break;
           }
+          // The leaf is the recomputed hash. A served `record_hash` that differs is a defect of the copy (§3).
+          if (ars[i].record_hash !== undefined && ars[i].record_hash !== leaves[i])
+            reasons.push(`range-record-mismatch:position-${i}-served-record_hash-differs`);
         }
         if (reasons.length === 0 && merkleRoot(leaves) !== cp.merkle_root) reasons.push("merkle-root-mismatch");
       }
@@ -319,7 +399,8 @@ export function verifyCheckpoint(cp, ars, prevCp, ed25519PubkeyPem, hmacSecret, 
 
     // Checkpoint chain.
     if (prevCp !== undefined && prevCp !== null) {
-      verifyCheckpointLink(cp, prevCp, reasons, caveats);
+      if (verifyCheckpointLink(cp, prevCp, reasons, caveats, opts.prevCheckpointText))
+        verifyRangeAdjacency(cp, prevCp, reasons);
     } else if (cp.prev_checkpoint_hash !== ZERO64) {
       caveats.push("UNANCHORED:no-prior-checkpoint-supplied");
     }
@@ -455,6 +536,8 @@ export function verifyInclusion(ar, auditPathValue, cp) {
   if (typeof ar !== "object" || ar === null || Array.isArray(ar)) return bad(["not-a-json-object"]);
   validateRecordShape(ar, shape);
   if (shape.length > 0) return bad(shape);
+  // The record and the Checkpoint are of one Log. A Checkpoint given as a bare root names no Log to compare.
+  if (cp.log_id !== undefined && ar.log_id !== cp.log_id) return bad(["record-checkpoint-mismatch:log_id"]);
   if (auditPathValue && typeof auditPathValue === "object" && !Array.isArray(auditPathValue)) {
     const wrapper = auditPathValue;
     const mismatch = [];
@@ -481,6 +564,9 @@ export function verifyInclusion(ar, auditPathValue, cp) {
   } catch (e) {
     return bad([`not-canonicalizable:${e.message}`]);
   }
+  // A served `record_hash` is checked, never used (§3).
+  if (ar.record_hash !== undefined && ar.record_hash !== leaf)
+    return bad(["record_hash-mismatch:served-value-differs-from-recomputed"]);
   try {
     if (!verifyInclusionPath(leaf, auditPathValue, cp.merkle_root))
       return bad(["inclusion-proof-failed:path-does-not-reproduce-root"]);
